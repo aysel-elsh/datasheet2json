@@ -57,6 +57,8 @@ datasheet2json CAT24C256.pdf --csv -o cat24c256.csv
 - Unicode minus signs and en dashes are normalised, `(cid:N)` glyphs before units become `µ`,
   and every min/typ/max/value that is a plain number is also given as a float in `numeric`.
 - Pin tables, register maps and ordering tables are skipped.
+- **Tables that run onto the next page** are joined into one table, whether or not the
+  header is repeated. The JSON then lists every page in `pages`.
 
 Tested on datasheets from TI, onsemi and ISSI.
 
@@ -77,7 +79,6 @@ ds.to_dict()                  # plain JSON-ready dict
 - Tables need a text layer. Scanned PDFs need OCR first (e.g. `ocrmypdf`).
 - Tables without ruling lines aren't detected yet.
 - Header-less two-column tables (`Supply voltage | -0.3 V ~ 6 V`) are skipped.
-- A table that continues onto the next page without repeating its header loses the second half.
 - Values such as `VCC + 0.3` stay as text, with no float in `numeric`.
 
 If a datasheet comes out wrong, open an issue with a link to the PDF and the table name.

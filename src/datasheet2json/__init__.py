@@ -2,5 +2,5 @@
 
 from .extract import Datasheet, Spec, Table, extract, parse_number
 
-__version__ = "0.1.0"
+__version__ = "0.2.0"
 __all__ = ["Datasheet", "Spec", "Table", "extract", "parse_number"]

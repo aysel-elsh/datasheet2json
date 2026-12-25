@@ -11,13 +11,16 @@ How it works
    the cell lines, so cell borders alone give wrong columns.
 4. The nearest heading above the table ("Absolute Maximum Ratings", ...) names
    the section. Category rows like "POWER SUPPLY" are attached to the rows below.
+5. A headerless table at the top of the next page, as wide as the last spec
+   table, is read as that table's continuation: it reuses the header's columns
+   and its rows are appended to the same table.
 """
 
 from __future__ import annotations
 
 import re
 import statistics
-from dataclasses import asdict, dataclass, field
+from dataclasses import asdict, dataclass, field, replace
 from pathlib import Path
 
 import pdfplumber
@@ -155,11 +158,14 @@ class Table:
     page: int
     columns: list[str]
     specs: list[Spec]
+    pages: list[int] = field(default_factory=list)
+    """Every page the table appears on (more than one when it continues onto the next page)."""
 
     def to_dict(self) -> dict:
         return {
             "section": self.section,
             "page": self.page,
+            **({"pages": self.pages} if len(self.pages) > 1 else {}),
             "columns": self.columns,
             "specs": [s.to_dict() for s in self.specs],
         }
@@ -360,7 +366,27 @@ def _join_words(ws):
     return " ".join(out_lines).translate(_DASHES).strip()
 
 
-def _table_from(page, table, page_no, last) -> Table | None:
+@dataclass
+class _Layout:
+    """The column layout of a parsed table, kept so a continuation on the next page can reuse it."""
+
+    anchors: list[_Anchor]
+    x0: float
+    x1: float
+    category: str | None
+
+
+def _is_continuation(page, table, layout: _Layout | None) -> bool:
+    if layout is None:
+        return False
+    x0, top, x1, _ = table.bbox
+    # same width and position as the table it continues, and near the top of the page
+    return top < page.height * 0.3 and abs(x0 - layout.x0) < 6 and abs(x1 - layout.x1) < 6
+
+
+def _table_from(page, table, page_no, last, cont: _Layout | None = None) -> tuple[Table, _Layout, bool] | None:
+    """Parse one ruled table. With ``cont``, a table that has no header of its own is read
+    with the columns of ``cont`` (a table continued from the previous page)."""
     bands = _bands(table)
     if len(bands) < 2:
         return None
@@ -385,28 +411,32 @@ def _table_from(page, table, page_no, last) -> Table | None:
         sc = _header_score([w["text"] for w in ws])
         if sc > best:
             header_i, best = i, sc
-    if header_i is None or best < 2:
-        return None
-    hdr_words = band_words(header_i)
-    body_start = header_i + 1
+    continued = header_i is None or best < 2
+    if continued:
+        if cont is None:
+            return None
+        header_i, hdr_words, body_start = 0, [], 0
+    else:
+        hdr_words = band_words(header_i)
+        body_start = header_i + 1
 
     # Two-level headers: a group row ("Standard | Fast | Fast-Plus") over "Min Max Min Max".
     # The group row is either the band above the header or the header band itself
     # (when the Min/Max row comes right after it).
     groups = []
-    if body_start < len(bands):
+    if not continued and body_start < len(bands):
         sub = band_words(body_start)
         if sub and len(sub) >= 2 and all(_canon(w["text"]) in _NUMERIC_KEYS for w in sub):
             groups = _group_phrases([w for w in hdr_words if _canon(w["text"]) is None], min(x["x0"] for x in sub))
             hdr_words = [w for w in hdr_words if _canon(w["text"]) is not None or w["x1"] < min(x["x0"] for x in sub) - 20] + sub
             body_start += 1
-    if not groups and header_i > 0:
+    if not continued and not groups and header_i > 0:
         nums_here = [w for w in hdr_words if _canon(w["text"]) in _SPEC_KEYS]
         keys_here = [_canon(w["text"]) for w in nums_here]
         if len(keys_here) != len(set(keys_here)) and nums_here:  # repeated Min/Max -> grouped
             groups = _group_phrases(band_words(header_i - 1), min(w["x0"] for w in nums_here))
 
-    anchors: list[_Anchor] = []
+    anchors: list[_Anchor] = [replace(a) for a in cont.anchors] if continued else []
     for ph in _phrases(hdr_words):
         key = _canon(ph["text"])
         label = ph["text"]
@@ -510,7 +540,7 @@ def _table_from(page, table, page_no, last) -> Table | None:
 
     columns = [a.key for a in sorted(live + num, key=lambda a: a.x0)]
     specs: list[Spec] = []
-    category, prev = None, None
+    category, prev = (cont.category if continued else None), None
     fields = set(Spec.__dataclass_fields__) - {"extra", "category"}
     for b in sorted(rows):
         rec = {}
@@ -547,9 +577,12 @@ def _table_from(page, table, page_no, last) -> Table | None:
         prev = spec
     if not specs:
         return None
+    if continued and sum(bool(s.numbers()) for s in specs) * 2 < len(specs):
+        return None  # mostly non-numeric rows: some other headerless table, not a continuation
 
-    section = _section_title(page, table.bbox[1], page_no, last)
-    return Table(section, page_no, columns, specs)
+    layout = _Layout([replace(a) for a in anchors], table.bbox[0], table.bbox[2], category)
+    section = (last[0] if last else "Specifications") if continued else _section_title(page, table.bbox[1], page_no, last)
+    return Table(section, page_no, columns, specs, [page_no]), layout, continued
 
 
 def extract(path: str | Path, pages: list[int] | None = None) -> Datasheet:
@@ -561,15 +594,27 @@ def extract(path: str | Path, pages: list[int] | None = None) -> Datasheet:
     tables: list[Table] = []
     with pdfplumber.open(path) as pdf:
         last = None  # (section, page) of the previous spec table
+        layout = None  # its column layout, while it is the last table seen
         for i, page in enumerate(pdf.pages, start=1):
             if pages and i not in pages:
+                layout = None
                 continue
-            for t in page.find_tables():
+            for k, t in enumerate(page.find_tables()):
+                cont = layout if k == 0 and last and last[1] == i - 1 and _is_continuation(page, t, layout) else None
                 try:
-                    tbl = _table_from(page, t, i, last)
+                    got = _table_from(page, t, i, last, cont)
                 except Exception:  # one odd table shouldn't sink the whole file
+                    got = None
+                if not got:
+                    layout = None
                     continue
-                if tbl:
+                tbl, layout, continued = got
+                # merge a headerless continuation, or one that repeats the same header
+                same = cont is not None and tbl.columns == tables[-1].columns and tbl.section == tables[-1].section
+                if continued or same:
+                    tables[-1].specs.extend(tbl.specs)
+                    tables[-1].pages.append(i)
+                else:
                     tables.append(tbl)
-                    last = (tbl.section, i)
+                last = (tables[-1].section, i)
         return Datasheet(str(path.name), _guess_part(pdf), len(pdf.pages), tables)
